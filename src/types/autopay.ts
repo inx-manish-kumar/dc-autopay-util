@@ -1,20 +1,95 @@
-export type LookupMode = "phoneNumber" | "userId" | "both";
-
-export type ClearScope = "selected" | "all";
-
 export type ActionId =
+  | "fetchUsers"
+  | "fetchStatus"
   | "updateBalance"
   | "clearLogs"
-  | "triggerCron"
-  | "resetAndRerun";
+  | "triggerCron";
 
-export interface UserTargetPayload {
-  userId?: string;
-  phoneNumber?: string;
+export type AutoRechargeLogStatus =
+  | "INITIATED"
+  | "PAYMENT_CREATED"
+  | "SUCCESS"
+  | "FAILED"
+  | "UNKNOWN"
+  | "SKIPPED";
+
+export interface WabaUser {
+  _id: string;
+  firstName?: string;
+  lastName?: string;
+  phoneNumber: string;
+  balance: number;
+  rewardBalance: number;
+  regularQuantity?: number;
+  deliveryType?: string;
+  lowBalanceDays: number;
 }
 
-export interface UpdateBalanceRequest extends UserTargetPayload {
-  amount: number;
+export interface AutoRechargePopulatedUser {
+  _id?: string;
+  firstName?: string;
+  lastName?: string;
+  phoneNumber?: string;
+  balance?: number;
+  rewardBalance?: number;
+  isMandateActive?: boolean;
+}
+
+export interface AutoRechargeFailedRecord {
+  _userId?: AutoRechargePopulatedUser | string | null;
+  reason?: string;
+  error?: string;
+  failureReason?: string;
+  code?: string;
+  [key: string]: unknown;
+}
+
+export interface AutoRechargeCheckpoint {
+  status?: string;
+  totalEligibleUsers?: number;
+  totalProcessed?: number;
+  successCount?: number;
+  failureCount?: number;
+  skippedCount?: number;
+  lastProcessedUserId?: AutoRechargePopulatedUser | string | null;
+  failedRecords?: AutoRechargeFailedRecord[];
+  [key: string]: unknown;
+}
+
+export interface AutoRechargeSummary {
+  total: number;
+  initiated: number;
+  paymentCreated: number;
+  success: number;
+  failed: number;
+  unknown: number;
+  skipped: number;
+}
+
+export interface AutoRechargeLogEntry {
+  _id?: string;
+  _userId?: AutoRechargePopulatedUser | string | null;
+  cronRunId?: string;
+  status: AutoRechargeLogStatus;
+  amount?: number | null;
+  quantity?: number | null;
+  razorpayOrderId?: string | null;
+  razorpayPaymentId?: string | null;
+  failureReason?: string | null;
+  failureCode?: string | null;
+  balanceBefore?: number | null;
+  balanceAfter?: number | null;
+  attemptedAt?: string | null;
+  completedAt?: string | null;
+}
+
+export interface AutoRechargeStatusResponse {
+  message?: string;
+  error?: boolean;
+  checkpoint?: AutoRechargeCheckpoint | null;
+  cronRunId?: string | null;
+  summary?: AutoRechargeSummary;
+  data?: AutoRechargeLogEntry[];
 }
 
 export interface UpdateBalanceData {
@@ -53,7 +128,7 @@ export interface ActivityLogEntry {
   endpoint: string;
   targetBaseUrl: string;
   viaProxy: boolean;
-  requestPayload: Record<string, unknown>;
+  requestPayload: Record<string, unknown> | null;
   status: number | null;
   latencyMs: number;
   ok: boolean;

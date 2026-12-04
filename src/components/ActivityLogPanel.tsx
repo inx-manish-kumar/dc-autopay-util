@@ -49,7 +49,7 @@ export function ActivityLogPanel({
   return (
     <aside
       aria-label="Execution Activity Log"
-      className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-sm xl:sticky xl:top-6 xl:max-h-[calc(100vh-3rem)]"
+      className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-sm xl:sticky xl:top-28 xl:max-h-[calc(100vh-8rem)]"
     >
       <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-3.5">
         <div className="flex items-center gap-2">
@@ -131,17 +131,19 @@ export function ActivityLogPanel({
 
                   <p className="mt-2 text-xs text-slate-700">{entry.message}</p>
 
-                  <div className="mt-2">
-                    <span className="text-[11px] font-medium text-slate-500">
-                      Payload:
-                    </span>
-                    <pre
-                      tabIndex={0}
-                      className="mt-1 overflow-x-auto rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100"
-                    >
-                      <code>{JSON.stringify(entry.requestPayload)}</code>
-                    </pre>
-                  </div>
+                  {entry.requestPayload !== null && (
+                    <div className="mt-2">
+                      <span className="text-[11px] font-medium text-slate-500">
+                        Payload:
+                      </span>
+                      <pre
+                        tabIndex={0}
+                        className="mt-1 overflow-x-auto rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100"
+                      >
+                        <code>{JSON.stringify(entry.requestPayload)}</code>
+                      </pre>
+                    </div>
+                  )}
 
                   <details className="mt-2 group">
                     <summary className="cursor-pointer select-none text-[11px] font-medium text-teal-800 hover:text-teal-950">

@@ -1,45 +1,55 @@
 "use client";
 
-import { FormEvent, useId, useMemo, useState } from "react";
+import {
+  FormEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertOctagon,
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
+  ChevronDown,
   Database,
   Loader2,
   Play,
   RefreshCw,
-  RotateCcw,
   Server,
   ShieldAlert,
-  User,
-  Wallet,
+  Users,
 } from "lucide-react";
 import {
   DEFAULT_API_BASE_URL,
   DEFAULT_QA_PHONE,
   STORAGE_KEYS,
+  callTaskRunner,
   isValidHttpUrl,
-  postTaskRunner,
   sanitizeBaseUrl,
 } from "@/lib/autopay-client";
 import { useLocalStorageString } from "@/lib/use-local-storage";
 import type {
   ActionId,
   ActivityLogEntry,
+  AutoRechargeStatusResponse,
   ClearLogsData,
-  ClearScope,
-  LookupMode,
   ProxyCallResult,
   UpdateBalanceData,
-  UserTargetPayload,
+  WabaUser,
 } from "@/types/autopay";
 import { ActivityLogPanel } from "./ActivityLogPanel";
 import { ConfirmAllUsersDialog } from "./ConfirmAllUsersDialog";
+import {
+  CronProgressPanel,
+  type StatusScopeFilter,
+  type StatusValueFilter,
+} from "./CronProgressPanel";
 
-const BALANCE_PRESETS = [-10, -5, 5, 10] as const;
 const AUTO_RECHARGE_THRESHOLD_LITRES = 5;
+const AUTO_POLL_INTERVAL_MS = 3000;
 
 interface StepFeedback {
   tone: "success" | "error" | "warning";
@@ -47,51 +57,57 @@ interface StepFeedback {
   message: string;
 }
 
-function buildTargetPayload(
-  lookupMode: LookupMode,
-  phoneNumber: string,
-  userId: string
-): { payload: UserTargetPayload; validationError: string | null } {
-  const cleanPhone = phoneNumber.trim();
-  const cleanUserId = userId.trim();
-
-  if (lookupMode === "phoneNumber") {
-    if (!cleanPhone) {
-      return {
-        payload: {},
-        validationError:
-          "Enter a Phone Number in the Target User Context Bar (or switch lookup mode).",
-      };
-    }
-    return { payload: { phoneNumber: cleanPhone }, validationError: null };
-  }
-
-  if (lookupMode === "userId") {
-    if (!cleanUserId) {
-      return {
-        payload: {},
-        validationError:
-          "Enter a User ID in the Target User Context Bar (or switch lookup mode).",
-      };
-    }
-    return { payload: { userId: cleanUserId }, validationError: null };
-  }
-
-  if (!cleanPhone && !cleanUserId) {
+function parseSignedAmount(raw: string): {
+  amount: number | null;
+  error: string | null;
+} {
+  const cleaned = raw.trim().replace(/\s+/g, "");
+  if (!cleaned) {
     return {
-      payload: {},
-      validationError:
-        "Enter at least a Phone Number or User ID in the Target User Context Bar.",
+      amount: null,
+      error: "Enter a delta such as +10 or -10.",
     };
   }
-
-  const payload: UserTargetPayload = {};
-  if (cleanPhone) payload.phoneNumber = cleanPhone;
-  if (cleanUserId) payload.userId = cleanUserId;
-  return { payload, validationError: null };
+  if (!/^[+-]?\d+(\.\d+)?$/.test(cleaned)) {
+    return {
+      amount: null,
+      error: "Invalid number. Use format like +10, -10, or -5.5.",
+    };
+  }
+  const parsed = Number(cleaned);
+  if (!Number.isFinite(parsed) || parsed === 0) {
+    return {
+      amount: null,
+      error: "Amount must be non-zero (e.g. +10 or -10).",
+    };
+  }
+  return { amount: parsed, error: null };
 }
 
-function StepBanner({ feedback }: { feedback: StepFeedback | null }) {
+function buildStatusEndpoint(
+  scope: StatusScopeFilter,
+  statusFilter: StatusValueFilter
+): string {
+  const params = new URLSearchParams();
+  if (scope === "all") {
+    params.set("scope", "all");
+  }
+  if (statusFilter !== "ALL") {
+    params.set("status", statusFilter);
+  }
+  const qs = params.toString();
+  return qs
+    ? `/api/v3/taskRunner/getAutoRechargeStatus?${qs}`
+    : "/api/v3/taskRunner/getAutoRechargeStatus";
+}
+
+function StepBanner({
+  feedback,
+  compact = false,
+}: {
+  feedback: StepFeedback | null;
+  compact?: boolean;
+}) {
   if (!feedback) return null;
 
   const styles =
@@ -111,13 +127,15 @@ function StepBanner({ feedback }: { feedback: StepFeedback | null }) {
   return (
     <div
       role={feedback.tone === "error" ? "alert" : "status"}
-      className={`mt-4 flex items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm ${styles}`}
+      className={`flex items-start gap-2 rounded-lg border px-3 py-2 ${
+        compact ? "text-xs" : "mt-4 text-sm"
+      } ${styles}`}
     >
       <Icon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {feedback.status !== null && (
-            <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-xs font-semibold ring-1 ring-black/10">
+            <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[11px] font-semibold ring-1 ring-black/10">
               {feedback.status === 0 ? "NETWORK" : `HTTP ${feedback.status}`}
             </span>
           )}
@@ -130,9 +148,7 @@ function StepBanner({ feedback }: { feedback: StepFeedback | null }) {
 
 export function QaDashboard() {
   const baseUrlInputId = useId();
-  const phoneInputId = useId();
-  const userIdInputId = useId();
-  const amountInputId = useId();
+  const serverPanelId = useId();
 
   // Backend config state (persisted in localStorage)
   const [baseUrl, setBaseUrl] = useLocalStorageString(
@@ -145,40 +161,37 @@ export function QaDashboard() {
   );
   const viaProxy = viaProxyRaw !== "false";
   const setViaProxy = (next: boolean) => setViaProxyRaw(String(next));
+  const [serverPanelOpen, setServerPanelOpen] = useState<boolean>(false);
 
-  // Target user context state (persisted in localStorage)
-  const [lookupModeRaw, setLookupModeRaw] = useLocalStorageString(
-    STORAGE_KEYS.lookupMode,
-    "phoneNumber"
+  // WABA users state
+  const [users, setUsers] = useState<WabaUser[]>([]);
+  const [usersLoading, setUsersLoading] = useState<boolean>(true);
+  const [usersFeedback, setUsersFeedback] = useState<StepFeedback | null>(null);
+  const [amountDrafts, setAmountDrafts] = useState<Record<string, string>>({});
+  const [rowFeedback, setRowFeedback] = useState<Record<string, StepFeedback>>(
+    {}
   );
-  const lookupMode: LookupMode =
-    lookupModeRaw === "userId" || lookupModeRaw === "both"
-      ? lookupModeRaw
-      : "phoneNumber";
-  const setLookupMode = (next: LookupMode) => setLookupModeRaw(next);
-  const [phoneNumber, setPhoneNumber] = useLocalStorageString(
-    STORAGE_KEYS.phoneNumber,
-    DEFAULT_QA_PHONE
-  );
-  const [userId, setUserId] = useLocalStorageString(STORAGE_KEYS.userId, "");
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
 
-  // Step 1 state
-  const [amountInput, setAmountInput] = useState<string>("-10");
-  const [walletData, setWalletData] = useState<UpdateBalanceData | null>(null);
-  const [step1Feedback, setStep1Feedback] = useState<StepFeedback | null>(null);
+  // Cron progress state
+  const [statusData, setStatusData] =
+    useState<AutoRechargeStatusResponse | null>(null);
+  const [statusLoading, setStatusLoading] = useState<boolean>(true);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [statusUpdatedAt, setStatusUpdatedAt] = useState<string | null>(null);
+  const [scopeFilter, setScopeFilter] = useState<StatusScopeFilter>("latest");
+  const [statusFilter, setStatusFilter] = useState<StatusValueFilter>("ALL");
+  const [autoPoll, setAutoPoll] = useState<boolean>(false);
+  const lastSuccessCountRef = useRef<number>(0);
 
-  // Step 2 state
-  const [clearScope, setClearScope] = useState<ClearScope>("selected");
+  // Clear logs state
   const [confirmAllOpen, setConfirmAllOpen] = useState<boolean>(false);
   const [clearResult, setClearResult] = useState<ClearLogsData | null>(null);
-  const [step2Feedback, setStep2Feedback] = useState<StepFeedback | null>(null);
+  const [clearFeedback, setClearFeedback] = useState<StepFeedback | null>(null);
 
-  // Step 3 state
+  // Trigger cron state
   const [cronConflict409, setCronConflict409] = useState<string | null>(null);
-  const [step3Feedback, setStep3Feedback] = useState<StepFeedback | null>(null);
-
-  // Reset & Re-run state
-  const [resetFlowStatus, setResetFlowStatus] = useState<string | null>(null);
+  const [cronFeedback, setCronFeedback] = useState<StepFeedback | null>(null);
 
   // Production 403 alert state
   const [productionAlert, setProductionAlert] = useState<{
@@ -194,213 +207,361 @@ export function QaDashboard() {
   const baseUrlValid = useMemo(() => isValidHttpUrl(baseUrl), [baseUrl]);
   const isBusy = inFlight !== null;
 
-  const targetUserPreview = useMemo(() => {
-    return buildTargetPayload(lookupMode, phoneNumber, userId);
-  }, [lookupMode, phoneNumber, userId]);
+  // Filter strictly for users whose lastName includes "WABA" (case-insensitive)
+  const wabaUsers = useMemo(
+    () =>
+      users.filter((user) =>
+        (user.lastName ?? "").toLowerCase().includes("waba")
+      ),
+    [users]
+  );
 
-  function appendActivityLog(entry: Omit<ActivityLogEntry, "id" | "timestamp">) {
-    const id =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const appendActivityLog = useCallback(
+    (entry: Omit<ActivityLogEntry, "id" | "timestamp">) => {
+      const id =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
-    setActivityLog((prev) => [
-      {
-        ...entry,
-        id,
-        timestamp: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
-  }
+      setActivityLog((prev) => [
+        {
+          ...entry,
+          id,
+          timestamp: new Date().toISOString(),
+        },
+        ...prev,
+      ]);
+    },
+    []
+  );
 
-  async function executeRunnerCall<T>(params: {
-    label: string;
-    endpoint: string;
-    payload: Record<string, unknown>;
-  }): Promise<ProxyCallResult<T>> {
-    const cleanBase = sanitizeBaseUrl(baseUrl);
-    const result = await postTaskRunner<T>({
-      endpoint: params.endpoint,
-      payload: params.payload,
-      baseUrl: cleanBase,
-      viaProxy,
-    });
-
-    const bodyMessage =
-      typeof result.body?.message === "string"
-        ? result.body.message
-        : result.ok
-          ? "Request succeeded"
-          : `Request failed (HTTP ${result.status})`;
-
-    if (result.isProductionForbidden) {
-      setProductionAlert({
+  const executeRunnerCall = useCallback(
+    async <T,>(params: {
+      label: string;
+      method: "GET" | "POST";
+      endpoint: string;
+      payload?: Record<string, unknown>;
+      overrideBaseUrl?: string;
+      silentLog?: boolean;
+    }): Promise<ProxyCallResult<T>> => {
+      const cleanBase = sanitizeBaseUrl(params.overrideBaseUrl ?? baseUrl);
+      const result = await callTaskRunner<T>({
+        method: params.method,
         endpoint: params.endpoint,
-        message: bodyMessage,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    appendActivityLog({
-      label: params.label,
-      method: "POST",
-      endpoint: params.endpoint,
-      targetBaseUrl: cleanBase,
-      viaProxy,
-      requestPayload: params.payload,
-      status: result.status,
-      latencyMs: result.latencyMs,
-      ok: result.ok,
-      is409: result.status === 409,
-      is403: result.status === 403,
-      isNetworkError: result.isNetworkError,
-      message: bodyMessage,
-      responseBody: result.body,
-    });
-
-    return result;
-  }
-
-  async function handleUpdateBalance(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (isBusy) return;
-
-    if (!baseUrlValid) {
-      setStep1Feedback({
-        tone: "error",
-        status: null,
-        message: "Configure a valid http:// or https:// Backend Base URL first.",
-      });
-      return;
-    }
-
-    const { payload: targetPayload, validationError } = targetUserPreview;
-    if (validationError) {
-      setStep1Feedback({
-        tone: "error",
-        status: null,
-        message: validationError,
-      });
-      return;
-    }
-
-    const parsedAmount = Number(amountInput);
-    if (!Number.isFinite(parsedAmount) || parsedAmount === 0) {
-      setStep1Feedback({
-        tone: "error",
-        status: null,
-        message: "Enter a non-zero numeric delta in litres (e.g. -10 or +5).",
-      });
-      return;
-    }
-
-    setInFlight("updateBalance");
-    setStep1Feedback(null);
-
-    try {
-      const requestPayload = {
-        ...targetPayload,
-        amount: parsedAmount,
-      };
-
-      const res = await executeRunnerCall<UpdateBalanceData>({
-        label: "Update User Balance",
-        endpoint: "/api/v3/taskRunner/updateUserBalance",
-        payload: requestPayload,
+        payload: params.payload,
+        baseUrl: cleanBase,
+        viaProxy,
       });
 
-      if (res.ok && res.body && "data" in res.body && res.body.data) {
-        const data = res.body.data as UpdateBalanceData;
-        setWalletData(data);
-        setStep1Feedback({
-          tone: "success",
-          status: res.status,
-          message:
-            (res.body.message as string) || "Wallet balance updated successfully.",
+      const bodyMessage =
+        typeof result.body?.message === "string"
+          ? result.body.message
+          : result.ok
+            ? "Request succeeded"
+            : `Request failed (HTTP ${result.status})`;
+
+      if (result.isProductionForbidden) {
+        setProductionAlert({
+          endpoint: params.endpoint,
+          message: bodyMessage,
+          timestamp: new Date().toISOString(),
         });
-      } else {
-        setStep1Feedback({
+      }
+
+      if (!params.silentLog) {
+        appendActivityLog({
+          label: params.label,
+          method: params.method,
+          endpoint: params.endpoint,
+          targetBaseUrl: cleanBase,
+          viaProxy,
+          requestPayload:
+            params.method === "POST" ? (params.payload ?? {}) : null,
+          status: result.status,
+          latencyMs: result.latencyMs,
+          ok: result.ok,
+          is409: result.status === 409,
+          is403: result.status === 403,
+          isNetworkError: result.isNetworkError,
+          message: bodyMessage,
+          responseBody: result.body,
+        });
+      }
+
+      return result;
+    },
+    [appendActivityLog, baseUrl, viaProxy]
+  );
+
+  const fetchWabaUsers = useCallback(
+    async (options?: { overrideBaseUrl?: string; silentLog?: boolean }) => {
+      const targetUrl = options?.overrideBaseUrl ?? baseUrl;
+      if (!isValidHttpUrl(targetUrl)) {
+        setUsersLoading(false);
+        setUsersFeedback({
+          tone: "error",
+          status: null,
+          message: "Configure a valid http:// or https:// Backend Base URL.",
+        });
+        return;
+      }
+
+      if (!options?.silentLog) {
+        setUsersFeedback(null);
+      }
+
+      const res = await executeRunnerCall<WabaUser[]>({
+        label: "Fetch WABA Users",
+        method: "GET",
+        endpoint: "/api/v3/taskRunner/getWabaUsers",
+        overrideBaseUrl: targetUrl,
+        silentLog: options?.silentLog,
+      });
+
+      if (
+        res.ok &&
+        res.body &&
+        "data" in res.body &&
+        Array.isArray(res.body.data)
+      ) {
+        const fetched = res.body.data as WabaUser[];
+        setUsers(fetched);
+        if (!options?.silentLog) {
+          setUsersFeedback({
+            tone: "success",
+            status: res.status,
+            message:
+              (res.body.message as string) ||
+              `Loaded ${fetched.length} WABA test user(s).`,
+          });
+        }
+      } else if (!options?.silentLog) {
+        setUsersFeedback({
           tone: "error",
           status: res.status,
           message:
-            (res.body?.message as string) ||
-            "Failed to update wallet balance.",
+            (res.body?.message as string) || "Failed to fetch WABA users.",
         });
       }
+      setUsersLoading(false);
+    },
+    [baseUrl, executeRunnerCall]
+  );
+
+  const fetchCronStatus = useCallback(
+    async (options?: {
+      overrideBaseUrl?: string;
+      scope?: StatusScopeFilter;
+      status?: StatusValueFilter;
+      silentLog?: boolean;
+    }) => {
+      const targetUrl = options?.overrideBaseUrl ?? baseUrl;
+      const scope = options?.scope ?? scopeFilter;
+      const status = options?.status ?? statusFilter;
+
+      if (!isValidHttpUrl(targetUrl)) {
+        setStatusLoading(false);
+        setStatusError("Configure a valid http:// or https:// Backend Base URL.");
+        return;
+      }
+
+      const endpoint = buildStatusEndpoint(scope, status);
+      const res = await executeRunnerCall<AutoRechargeStatusResponse>({
+        label: "Fetch Cron Progress",
+        method: "GET",
+        endpoint,
+        overrideBaseUrl: targetUrl,
+        silentLog: options?.silentLog,
+      });
+
+      if (res.ok && res.body) {
+        const parsed = res.body as AutoRechargeStatusResponse;
+        setStatusData(parsed);
+        setStatusError(null);
+        setStatusUpdatedAt(new Date().toISOString());
+
+        const nextSuccessCount = parsed.summary?.success ?? 0;
+        if (nextSuccessCount > lastSuccessCountRef.current) {
+          lastSuccessCountRef.current = nextSuccessCount;
+          void fetchWabaUsers({ overrideBaseUrl: targetUrl, silentLog: true });
+        } else {
+          lastSuccessCountRef.current = nextSuccessCount;
+        }
+      } else {
+        setStatusError(
+          (res.body?.message as string) ||
+            "Failed to fetch auto-recharge cron status."
+        );
+      }
+      setStatusLoading(false);
+    },
+    [baseUrl, executeRunnerCall, fetchWabaUsers, scopeFilter, statusFilter]
+  );
+
+  // Auto-load WABA users and cron status once on initial mount
+  const didInitialFetch = useRef(false);
+  useEffect(() => {
+    if (didInitialFetch.current) return;
+    didInitialFetch.current = true;
+    void fetchWabaUsers();
+    void fetchCronStatus();
+  }, [fetchWabaUsers, fetchCronStatus]);
+
+  // Background auto-polling every 3s when enabled
+  useEffect(() => {
+    if (!autoPoll || !baseUrlValid) return;
+
+    const timer = window.setInterval(() => {
+      void fetchCronStatus({ silentLog: true });
+    }, AUTO_POLL_INTERVAL_MS);
+
+    return () => window.clearInterval(timer);
+  }, [autoPoll, baseUrlValid, fetchCronStatus]);
+
+  async function handleReloadAll(overrideBaseUrl?: string) {
+    if (isBusy) return;
+    setInFlight("fetchUsers");
+    setUsersLoading(true);
+    setStatusLoading(true);
+    try {
+      await Promise.all([
+        fetchWabaUsers({ overrideBaseUrl }),
+        fetchCronStatus({ overrideBaseUrl }),
+      ]);
     } finally {
       setInFlight(null);
     }
   }
 
-  async function runClearLogs(scope: ClearScope): Promise<boolean> {
-    if (!baseUrlValid) {
-      setStep2Feedback({
-        tone: "error",
-        status: null,
-        message: "Configure a valid http:// or https:// Backend Base URL first.",
-      });
-      return false;
+  async function handleRefreshUsersClick(overrideBaseUrl?: string) {
+    if (isBusy) return;
+    setInFlight("fetchUsers");
+    setUsersLoading(true);
+    try {
+      await fetchWabaUsers({ overrideBaseUrl });
+    } finally {
+      setInFlight(null);
     }
-
-    let requestPayload: Record<string, unknown> = {};
-    if (scope === "selected") {
-      const { payload, validationError } = targetUserPreview;
-      if (validationError) {
-        setStep2Feedback({
-          tone: "error",
-          status: null,
-          message: validationError,
-        });
-        return false;
-      }
-      requestPayload = { ...payload };
-    }
-
-    setStep2Feedback(null);
-
-    const res = await executeRunnerCall<ClearLogsData>({
-      label:
-        scope === "all"
-          ? "Clear AUTO_RECHARGE Logs (All Users)"
-          : "Clear AUTO_RECHARGE Logs (Selected User)",
-      endpoint: "/api/v3/taskRunner/clearAutoRechargeLogs",
-      payload: requestPayload,
-    });
-
-    if (res.ok && res.body && "data" in res.body && res.body.data) {
-      setClearResult(res.body.data as ClearLogsData);
-      setStep2Feedback({
-        tone: "success",
-        status: res.status,
-        message:
-          (res.body.message as string) || "AUTO_RECHARGE logs cleared.",
-      });
-      return true;
-    }
-
-    setStep2Feedback({
-      tone: "error",
-      status: res.status,
-      message:
-        (res.body?.message as string) || "Failed to clear AUTO_RECHARGE logs.",
-    });
-    return false;
   }
 
-  async function handleClearLogsSubmit(e: FormEvent<HTMLFormElement>) {
+  async function handleRefreshStatusClick() {
+    if (isBusy) return;
+    setInFlight("fetchStatus");
+    setStatusLoading(true);
+    try {
+      await fetchCronStatus();
+    } finally {
+      setInFlight(null);
+    }
+  }
+
+  function handleScopeChange(nextScope: StatusScopeFilter) {
+    setScopeFilter(nextScope);
+    setStatusLoading(true);
+    void fetchCronStatus({ scope: nextScope, status: statusFilter });
+  }
+
+  function handleStatusFilterChange(nextStatus: StatusValueFilter) {
+    setStatusFilter(nextStatus);
+    setStatusLoading(true);
+    void fetchCronStatus({ scope: scopeFilter, status: nextStatus });
+  }
+
+  async function handleUpdateUserBalance(
+    e: FormEvent<HTMLFormElement>,
+    user: WabaUser
+  ) {
     e.preventDefault();
     if (isBusy) return;
 
-    if (clearScope === "all") {
-      setConfirmAllOpen(true);
+    if (!baseUrlValid) {
+      setRowFeedback((prev) => ({
+        ...prev,
+        [user._id]: {
+          tone: "error",
+          status: null,
+          message: "Configure a valid Backend Base URL first.",
+        },
+      }));
       return;
     }
 
-    setInFlight("clearLogs");
+    const rawDraft = amountDrafts[user._id] ?? "";
+    const { amount, error } = parseSignedAmount(rawDraft);
+    if (error || amount === null) {
+      setRowFeedback((prev) => ({
+        ...prev,
+        [user._id]: {
+          tone: "error",
+          status: null,
+          message: error ?? "Invalid amount.",
+        },
+      }));
+      return;
+    }
+
+    setInFlight("updateBalance");
+    setUpdatingUserId(user._id);
+    setRowFeedback((prev) => {
+      const next = { ...prev };
+      delete next[user._id];
+      return next;
+    });
+
     try {
-      await runClearLogs("selected");
+      const payload = {
+        userId: user._id,
+        amount,
+      };
+
+      const fullName =
+        `${user.firstName ?? ""} ${user.lastName ?? ""}`.trim() ||
+        user.phoneNumber;
+
+      const res = await executeRunnerCall<UpdateBalanceData>({
+        label: `Update Balance (${fullName})`,
+        method: "POST",
+        endpoint: "/api/v3/taskRunner/updateUserBalance",
+        payload,
+      });
+
+      if (res.ok && res.body && "data" in res.body && res.body.data) {
+        const updated = res.body.data as UpdateBalanceData;
+        setUsers((prev) =>
+          prev.map((item) =>
+            item._id === user._id
+              ? {
+                  ...item,
+                  balance: updated.balance,
+                  rewardBalance: updated.rewardBalance,
+                  lowBalanceDays: updated.lowBalanceDays,
+                }
+              : item
+          )
+        );
+        setAmountDrafts((prev) => ({ ...prev, [user._id]: "" }));
+        setRowFeedback((prev) => ({
+          ...prev,
+          [user._id]: {
+            tone: "success",
+            status: res.status,
+            message: `Updated (${amount > 0 ? `+${amount}` : amount} L) → balance is now ${updated.balance} L.`,
+          },
+        }));
+      } else {
+        setRowFeedback((prev) => ({
+          ...prev,
+          [user._id]: {
+            tone: "error",
+            status: res.status,
+            message:
+              (res.body?.message as string) ||
+              "Failed to update wallet balance.",
+          },
+        }));
+      }
     } finally {
+      setUpdatingUserId(null);
       setInFlight(null);
     }
   }
@@ -408,120 +569,109 @@ export function QaDashboard() {
   async function handleConfirmClearAll() {
     setConfirmAllOpen(false);
     if (isBusy) return;
-    setInFlight("clearLogs");
-    try {
-      await runClearLogs("all");
-    } finally {
-      setInFlight(null);
-    }
-  }
 
-  async function runTriggerCron(): Promise<boolean> {
     if (!baseUrlValid) {
-      setStep3Feedback({
+      setClearFeedback({
         tone: "error",
         status: null,
         message: "Configure a valid http:// or https:// Backend Base URL first.",
       });
-      return false;
+      return;
     }
 
-    setStep3Feedback(null);
-    setCronConflict409(null);
+    setInFlight("clearLogs");
+    setClearFeedback(null);
 
-    const res = await executeRunnerCall<undefined>({
-      label: "Trigger Auto-Recharge Cron",
-      endpoint: "/api/v3/taskRunner/manualAutoRecharge",
-      payload: {},
-    });
-
-    if (res.status === 409) {
-      const msg =
-        (res.body?.message as string) || "Auto-recharge cron is already running";
-      setCronConflict409(msg);
-      setStep3Feedback({
-        tone: "warning",
-        status: 409,
-        message: msg,
-      });
-      return false;
-    }
-
-    if (res.ok) {
-      setStep3Feedback({
-        tone: "success",
-        status: res.status,
-        message:
-          (res.body?.message as string) ||
-          "Auto-recharge cron triggered manually in background",
-      });
-      return true;
-    }
-
-    setStep3Feedback({
-      tone: "error",
-      status: res.status,
-      message:
-        (res.body?.message as string) || "Failed to trigger auto-recharge cron.",
-    });
-    return false;
-  }
-
-  async function handleTriggerCronClick() {
-    if (isBusy) return;
-    setInFlight("triggerCron");
     try {
-      await runTriggerCron();
+      const res = await executeRunnerCall<ClearLogsData>({
+        label: "Clear AUTO_RECHARGE Logs (All Users)",
+        method: "POST",
+        endpoint: "/api/v3/taskRunner/clearAutoRechargeLogs",
+        payload: {},
+      });
+
+      if (res.ok && res.body && "data" in res.body && res.body.data) {
+        const data = res.body.data as ClearLogsData;
+        setClearResult(data);
+        setClearFeedback({
+          tone: "success",
+          status: res.status,
+          message: `${(res.body.message as string) || "AUTO_RECHARGE logs cleared"} (deletedCount: ${data.deletedCount}).`,
+        });
+        void fetchCronStatus({ silentLog: true });
+      } else {
+        setClearFeedback({
+          tone: "error",
+          status: res.status,
+          message:
+            (res.body?.message as string) ||
+            "Failed to clear AUTO_RECHARGE logs.",
+        });
+      }
     } finally {
       setInFlight(null);
     }
   }
 
-  async function handleResetAndRerun() {
+  async function handleTriggerCronClick() {
     if (isBusy) return;
 
     if (!baseUrlValid) {
-      setResetFlowStatus(
-        "Stopped: enter a valid http:// or https:// Backend Base URL first."
-      );
-      return;
-    }
-
-    if (targetUserPreview.validationError) {
-      setStep2Feedback({
+      setCronFeedback({
         tone: "error",
         status: null,
-        message: targetUserPreview.validationError,
+        message: "Configure a valid http:// or https:// Backend Base URL first.",
       });
-      setResetFlowStatus(
-        "Stopped: target user identifier is required to clear logs safely."
-      );
       return;
     }
 
-    setInFlight("resetAndRerun");
-    setResetFlowStatus("Step 1/2: Clearing AUTO_RECHARGE logs for target user...");
+    setInFlight("triggerCron");
+    setCronFeedback(null);
+    setCronConflict409(null);
 
     try {
-      const cleared = await runClearLogs("selected");
-      if (!cleared) {
-        setResetFlowStatus(
-          "Stopped after Step 1/2: clearAutoRechargeLogs did not succeed."
-        );
+      const res = await executeRunnerCall<undefined>({
+        label: "Trigger Auto-Recharge Cron",
+        method: "POST",
+        endpoint: "/api/v3/taskRunner/manualAutoRecharge",
+        payload: {},
+      });
+
+      if (res.status === 409) {
+        const msg =
+          (res.body?.message as string) ||
+          "Auto-recharge cron is already running";
+        setCronConflict409(msg);
+        setCronFeedback({
+          tone: "warning",
+          status: 409,
+          message: msg,
+        });
+        setAutoPoll(true);
+        void fetchCronStatus();
         return;
       }
 
-      setResetFlowStatus("Step 2/2: Triggering manualAutoRecharge cron...");
-      const triggered = await runTriggerCron();
-      if (triggered) {
-        setResetFlowStatus(
-          "Completed: logs cleared for target user and auto-recharge cron triggered."
-        );
-      } else {
-        setResetFlowStatus(
-          "Step 1/2 cleared logs, but Step 2/2 cron trigger returned non-200 (check Step 3 & log)."
-        );
+      if (res.ok) {
+        setCronFeedback({
+          tone: "success",
+          status: res.status,
+          message:
+            (res.body?.message as string) ||
+            "Auto-recharge cron triggered manually in background",
+        });
+        setAutoPoll(true);
+        void fetchCronStatus();
+        return;
       }
+
+      setCronFeedback({
+        tone: "error",
+        status: res.status,
+        message:
+          (res.body?.message as string) ||
+          "Failed to trigger auto-recharge cron.",
+      });
     } finally {
       setInFlight(null);
     }
@@ -533,9 +683,9 @@ export function QaDashboard() {
       <div
         role="region"
         aria-label="Non-production environment warning"
-        className="border-b-2 border-amber-500 bg-slate-950 px-4 py-2.5 text-amber-300"
+        className="border-b-2 border-amber-500 bg-slate-950 px-4 py-2 text-amber-300"
       >
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 font-semibold tracking-wide">
             <ShieldAlert
               className="h-4 w-4 shrink-0 text-amber-400"
@@ -544,729 +694,97 @@ export function QaDashboard() {
             <span>NON-PRODUCTION QA TOOL ONLY</span>
           </div>
           <p className="text-slate-300">
-            Internal Dearcows Autopay test harness. Production backends reject
-            these endpoints with{" "}
+            Production backends reject these endpoints with{" "}
             <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-amber-300">
               HTTP 403
+            </code>
+            . Cron safety filter targets test phone{" "}
+            <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-amber-200">
+              {DEFAULT_QA_PHONE}
             </code>
             .
           </p>
         </div>
       </div>
 
-      {/* Header with Backend Environment & Proxy Configuration */}
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl flex-col gap-4 px-4 py-5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-teal-700 text-white shadow-sm">
+      {/* Sticky Header: Title + Server Config Toggle on Left, Primary Cron & Log Actions on Right */}
+      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 shadow-xs backdrop-blur">
+        <div className="mx-auto max-w-7xl px-4 py-3.5 sm:px-6">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            {/* Left: App title + compact Server URL trigger */}
+            <div className="flex items-start gap-3">
+              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-teal-700 text-white shadow-sm">
                 <RefreshCw className="h-5 w-5" aria-hidden="true" />
               </span>
-              <div>
-                <h1 className="text-lg font-bold tracking-tight text-slate-900 sm:text-xl">
+              <div className="min-w-0">
+                <h1 className="text-base font-bold tracking-tight text-slate-900 sm:text-lg">
                   Dearcows Autopay Auto-Recharge QA Console
                 </h1>
-                <p className="text-xs text-slate-600 sm:text-sm">
-                  3-step workflow to test low-balance triggers, log resets, and
-                  manual cron execution
-                </p>
-              </div>
-            </div>
-          </div>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono ${
+                      baseUrlValid
+                        ? "border-slate-200 bg-slate-50 text-slate-700"
+                        : "border-rose-300 bg-rose-50 text-rose-800"
+                    }`}
+                  >
+                    <Server
+                      className="h-3 w-3 text-teal-700"
+                      aria-hidden="true"
+                    />
+                    {baseUrlValid
+                      ? sanitizeBaseUrl(baseUrl)
+                      : "Invalid Server URL"}
+                    <span className="text-slate-400">•</span>
+                    <span>{viaProxy ? "proxy" : "direct"}</span>
+                  </span>
 
-          <div className="flex flex-col gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:min-w-[440px]">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor={baseUrlInputId}
-                className="flex items-center gap-1.5 text-xs font-semibold text-slate-700"
-              >
-                <Server className="h-3.5 w-3.5 text-teal-700" aria-hidden="true" />
-                Backend Base URL
-              </label>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setBaseUrl("http://localhost:8080")}
-                  className={`min-h-7 rounded px-2 py-0.5 text-[11px] font-medium transition ${
-                    sanitizeBaseUrl(baseUrl) === "http://localhost:8080"
-                      ? "bg-teal-700 text-white"
-                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                  }`}
-                >
-                  Local :8080
-                </button>
-                {DEFAULT_API_BASE_URL !== "http://localhost:8080" && (
                   <button
                     type="button"
-                    onClick={() => setBaseUrl(DEFAULT_API_BASE_URL)}
-                    className={`min-h-7 rounded px-2 py-0.5 text-[11px] font-medium transition ${
-                      sanitizeBaseUrl(baseUrl) ===
-                      sanitizeBaseUrl(DEFAULT_API_BASE_URL)
-                        ? "bg-teal-700 text-white"
-                        : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                    }`}
+                    aria-expanded={serverPanelOpen}
+                    aria-controls={serverPanelId}
+                    onClick={() => setServerPanelOpen((prev) => !prev)}
+                    className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                   >
-                    Env Default
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <input
-                id={baseUrlInputId}
-                type="url"
-                inputMode="url"
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                placeholder="http://localhost:8080"
-                aria-invalid={!baseUrlValid}
-                aria-describedby="backend-url-hint"
-                className={`min-h-10 flex-1 rounded-lg border px-3 py-1.5 font-mono text-sm text-slate-900 shadow-xs ${
-                  baseUrlValid
-                    ? "border-slate-300 bg-white"
-                    : "border-rose-500 bg-rose-50"
-                }`}
-              />
-
-              <label className="inline-flex min-h-10 cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 select-none">
-                <input
-                  type="checkbox"
-                  checked={viaProxy}
-                  onChange={(e) => setViaProxy(e.target.checked)}
-                  className="h-4 w-4 accent-teal-700"
-                />
-                <span>Use Next.js Proxy</span>
-              </label>
-            </div>
-
-            <p id="backend-url-hint" className="text-[11px] text-slate-500">
-              {baseUrlValid ? (
-                <>
-                  Routing via{" "}
-                  <code className="font-mono text-slate-700">
-                    {viaProxy
-                      ? `/api/proxy → ${sanitizeBaseUrl(baseUrl)}`
-                      : sanitizeBaseUrl(baseUrl)}
-                  </code>{" "}
-                  (persisted in localStorage)
-                </>
-              ) : (
-                <span className="font-medium text-rose-700">
-                  Enter a valid http:// or https:// URL (e.g.
-                  http://localhost:8080)
-                </span>
-              )}
-            </p>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {/* Explicit HTTP 403 Production Block Alert */}
-        {productionAlert && (
-          <div
-            role="alert"
-            className="mb-6 flex flex-wrap items-start justify-between gap-3 rounded-xl border-2 border-rose-500 bg-rose-50 p-4 text-rose-950 shadow-sm"
-          >
-            <div className="flex items-start gap-3">
-              <AlertOctagon
-                className="mt-0.5 h-5 w-5 shrink-0 text-rose-600"
-                aria-hidden="true"
-              />
-              <div>
-                <h2 className="text-sm font-bold text-rose-900">
-                  HTTP 403 Forbidden — Production Server Detected
-                </h2>
-                <p className="mt-1 text-sm text-rose-800">
-                  Endpoint{" "}
-                  <code className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-xs">
-                    {productionAlert.endpoint}
-                  </code>{" "}
-                  returned <strong>403</strong>:{" "}
-                  <span>{productionAlert.message}</span>. Switch Backend Base
-                  URL to a non-production (local or staging) server before
-                  continuing.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setProductionAlert(null)}
-              className="min-h-8 rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {/* Target User Context Bar */}
-        <section
-          aria-labelledby="target-context-heading"
-          className="mb-6 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-            <div className="flex items-center gap-2">
-              <User className="h-4 w-4 text-teal-700" aria-hidden="true" />
-              <h2
-                id="target-context-heading"
-                className="text-sm font-semibold text-slate-900 sm:text-base"
-              >
-                Target User Context Bar
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleResetAndRerun}
-              disabled={isBusy}
-              className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
-            >
-              {inFlight === "resetAndRerun" ? (
-                <Loader2
-                  className="h-4 w-4 animate-spin"
-                  aria-hidden="true"
-                />
-              ) : (
-                <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              )}
-              Reset &amp; Re-Run Cron
-            </button>
-          </div>
-
-          <div className="mt-4 grid gap-4 md:grid-cols-12">
-            {/* Lookup mode radio selector */}
-            <fieldset className="md:col-span-4">
-              <legend className="text-xs font-semibold text-slate-700">
-                Identifier Sent in Requests
-              </legend>
-              <div className="mt-1.5 grid grid-cols-3 gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1">
-                {(
-                  [
-                    { value: "phoneNumber", label: "Phone" },
-                    { value: "userId", label: "User ID" },
-                    { value: "both", label: "Both" },
-                  ] as const
-                ).map((option) => (
-                  <label
-                    key={option.value}
-                    className={`flex min-h-9 cursor-pointer items-center justify-center rounded-md px-2 text-xs font-medium transition select-none ${
-                      lookupMode === option.value
-                        ? "bg-white text-teal-800 shadow-xs ring-1 ring-slate-200"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="lookupMode"
-                      value={option.value}
-                      checked={lookupMode === option.value}
-                      onChange={() => setLookupMode(option.value)}
-                      className="sr-only"
-                    />
-                    {option.label}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-
-            {/* Phone number input */}
-            <div className="md:col-span-4">
-              <label
-                htmlFor={phoneInputId}
-                className="block text-xs font-semibold text-slate-700"
-              >
-                phoneNumber{" "}
-                {lookupMode === "userId" && (
-                  <span className="font-normal text-slate-400">(inactive)</span>
-                )}
-              </label>
-              <input
-                id={phoneInputId}
-                type="tel"
-                inputMode="tel"
-                autoComplete="tel"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                value={phoneNumber}
-                onChange={(e) => setPhoneNumber(e.target.value)}
-                placeholder="6378259689"
-                className="mt-1.5 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 shadow-xs"
-              />
-            </div>
-
-            {/* User ID input */}
-            <div className="md:col-span-4">
-              <label
-                htmlFor={userIdInputId}
-                className="block text-xs font-semibold text-slate-700"
-              >
-                userId{" "}
-                {lookupMode === "phoneNumber" && (
-                  <span className="font-normal text-slate-400">(inactive)</span>
-                )}
-              </label>
-              <input
-                id={userIdInputId}
-                type="text"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                value={userId}
-                onChange={(e) => setUserId(e.target.value)}
-                placeholder="Mongo ObjectId (optional)"
-                className="mt-1.5 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 shadow-xs"
-              />
-            </div>
-          </div>
-
-          {/* Quick-fill balance delta presets + payload preview */}
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-slate-600">
-                Quick-fill delta:
-              </span>
-              {BALANCE_PRESETS.map((preset) => {
-                const label = `${preset > 0 ? `+${preset}` : preset} L`;
-                const isSelected = Number(amountInput) === preset;
-                return (
-                  <button
-                    key={preset}
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => setAmountInput(String(preset))}
-                    className={`min-h-8 rounded-md border px-2.5 py-1 font-mono text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      isSelected
-                        ? "border-teal-700 bg-teal-50 text-teal-800"
-                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="text-xs text-slate-600">
-              Active target filter:{" "}
-              <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-800">
-                {targetUserPreview.validationError
-                  ? "incomplete"
-                  : JSON.stringify(targetUserPreview.payload)}
-              </code>
-            </div>
-          </div>
-
-          {resetFlowStatus && (
-            <p
-              role="status"
-              className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700"
-            >
-              {resetFlowStatus}
-            </p>
-          )}
-        </section>
-
-        {/* Main 2-column layout: 3-Step Guided Workflow + Activity Log */}
-        <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_440px]">
-          <div className="space-y-6">
-            {/* Step 1: Adjust Wallet Balance */}
-            <section
-              aria-labelledby="step-1-heading"
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
-            >
-              <div className="flex items-start gap-3">
-                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-700 font-mono text-sm font-bold text-white">
-                  1
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2
-                      id="step-1-heading"
-                      className="text-base font-semibold text-slate-900"
-                    >
-                      Adjust Wallet Balance
-                    </h2>
-                    <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
-                      POST /api/v3/taskRunner/updateUserBalance
-                    </code>
-                  </div>
-                  <p className="mt-1 text-sm text-slate-600">
-                    Apply a delta in <strong>litres</strong> (positive to credit,
-                    negative to deduct). Drop balance to{" "}
-                    <code className="rounded bg-amber-50 px-1 font-mono text-xs font-semibold text-amber-900">
-                      &lt;= {AUTO_RECHARGE_THRESHOLD_LITRES} L
-                    </code>{" "}
-                    so the auto-recharge cron picks up the user.
-                  </p>
-                </div>
-              </div>
-
-              <form onSubmit={handleUpdateBalance} className="mt-5 space-y-4">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                  <div className="flex-1">
-                    <label
-                      htmlFor={amountInputId}
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      Delta Amount (litres)
-                    </label>
-                    <span
-                      id="amount-hint"
-                      className="mt-0.5 block text-xs text-slate-500"
-                    >
-                      Example: -10 deducts 10 L; +10 adds 10 L
-                    </span>
-                    <input
-                      id={amountInputId}
-                      type="number"
-                      step="any"
-                      required
-                      aria-describedby="amount-hint"
-                      value={amountInput}
-                      onChange={(e) => setAmountInput(e.target.value)}
-                      className="mt-1.5 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 shadow-xs"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap gap-1.5">
-                    {BALANCE_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => setAmountInput(String(preset))}
-                        className={`min-h-11 rounded-lg border px-3 font-mono text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                          Number(amountInput) === preset
-                            ? "border-teal-700 bg-teal-50 text-teal-800"
-                            : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                        }`}
-                      >
-                        {preset > 0 ? `+${preset}` : preset}
-                      </button>
-                    ))}
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={isBusy}
-                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {inFlight === "updateBalance" ? (
-                      <Loader2
-                        className="h-4 w-4 animate-spin"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <Wallet className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    Update Balance
-                  </button>
-                </div>
-              </form>
-
-              <StepBanner feedback={step1Feedback} />
-
-              {/* Live Returned Wallet Snapshot */}
-              {walletData && (
-                <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold tracking-wide text-slate-700 uppercase">
-                        Returned Wallet Snapshot
-                      </span>
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                          walletData.balance <= AUTO_RECHARGE_THRESHOLD_LITRES
-                            ? "bg-emerald-100 text-emerald-900"
-                            : "bg-amber-100 text-amber-900"
-                        }`}
-                      >
-                        {walletData.balance <= AUTO_RECHARGE_THRESHOLD_LITRES
-                          ? `Eligible for Auto-Recharge (<= ${AUTO_RECHARGE_THRESHOLD_LITRES} L)`
-                          : `Above Threshold (> ${AUTO_RECHARGE_THRESHOLD_LITRES} L)`}
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => {
-                        setUserId(walletData._id);
-                        setLookupMode("userId");
-                      }}
-                      className="min-h-8 rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                    >
-                      Use _id ({walletData._id.slice(0, 8)}…)
-                    </button>
-                  </div>
-
-                  <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <div className="rounded-lg border border-slate-200 bg-white p-3">
-                      <dt className="text-[11px] font-medium text-slate-500">
-                        balance
-                      </dt>
-                      <dd className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
-                        {walletData.balance} L
-                      </dd>
-                    </div>
-                    <div className="rounded-lg border border-slate-200 bg-white p-3">
-                      <dt className="text-[11px] font-medium text-slate-500">
-                        rewardBalance
-                      </dt>
-                      <dd className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
-                        {walletData.rewardBalance} L
-                      </dd>
-                    </div>
-                    <div className="rounded-lg border border-slate-200 bg-white p-3">
-                      <dt className="text-[11px] font-medium text-slate-500">
-                        lowBalanceDays
-                      </dt>
-                      <dd className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
-                        {walletData.lowBalanceDays}
-                      </dd>
-                    </div>
-                    <div className="rounded-lg border border-slate-200 bg-white p-3">
-                      <dt className="text-[11px] font-medium text-slate-500">
-                        _id
-                      </dt>
-                      <dd
-                        className="mt-1 truncate font-mono text-xs font-semibold text-slate-800"
-                        title={walletData._id}
-                      >
-                        {walletData._id}
-                      </dd>
-                    </div>
-                  </dl>
-                </div>
-              )}
-            </section>
-
-            {/* Step 2: Clear AUTO_RECHARGE Records */}
-            <section
-              aria-labelledby="step-2-heading"
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
-            >
-              <div className="flex items-start gap-3">
-                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-700 font-mono text-sm font-bold text-white">
-                  2
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2
-                      id="step-2-heading"
-                      className="text-base font-semibold text-slate-900"
-                    >
-                      Clear <code>AUTO_RECHARGE</code> Logs
-                    </h2>
-                    <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
-                      POST /api/v3/taskRunner/clearAutoRechargeLogs
-                    </code>
-                  </div>
-                  <p className="mt-1 text-sm text-slate-600">
-                    Removes prior <code>AUTO_RECHARGE</code> entries so cooldown
-                    or idempotency checks allow re-testing.{" "}
-                    <code>MANDATE_SETUP</code>, <code>MANDATE_UPDATE</code>, and{" "}
-                    <code>MANDATE_CANCELLED</code> history stays intact.
-                  </p>
-                </div>
-              </div>
-
-              <form onSubmit={handleClearLogsSubmit} className="mt-5 space-y-4">
-                <fieldset>
-                  <legend className="text-xs font-semibold text-slate-700">
-                    Deletion Scope
-                  </legend>
-                  <div className="mt-2 grid gap-2.5 sm:grid-cols-2">
-                    <label
-                      className={`flex min-h-12 cursor-pointer items-start gap-3 rounded-lg border p-3 transition ${
-                        clearScope === "selected"
-                          ? "border-teal-600 bg-teal-50/60"
-                          : "border-slate-200 bg-white hover:bg-slate-50"
+                    <span>Change Backend URL</span>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 transition-transform ${
+                        serverPanelOpen ? "rotate-180" : ""
                       }`}
-                    >
-                      <input
-                        type="radio"
-                        name="clearScope"
-                        value="selected"
-                        checked={clearScope === "selected"}
-                        onChange={() => setClearScope("selected")}
-                        className="mt-1 h-4 w-4 accent-teal-700"
-                      />
-                      <div>
-                        <span className="block text-sm font-semibold text-slate-900">
-                          Selected User Only
-                        </span>
-                        <span className="block text-xs text-slate-600">
-                          Uses active identifier from Context Bar
-                        </span>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex min-h-12 cursor-pointer items-start gap-3 rounded-lg border p-3 transition ${
-                        clearScope === "all"
-                          ? "border-rose-500 bg-rose-50/70"
-                          : "border-slate-200 bg-white hover:bg-slate-50"
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="clearScope"
-                        value="all"
-                        checked={clearScope === "all"}
-                        onChange={() => setClearScope("all")}
-                        className="mt-1 h-4 w-4 accent-rose-600"
-                      />
-                      <div>
-                        <span className="block text-sm font-semibold text-slate-900">
-                          All Users (Confirmation Required)
-                        </span>
-                        <span className="block text-xs text-slate-600">
-                          Sends empty filter <code>{"{}"}</code>
-                        </span>
-                      </div>
-                    </label>
-                  </div>
-                </fieldset>
-
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-slate-600">
-                    Request body:{" "}
-                    <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-slate-800">
-                      {clearScope === "all"
-                        ? "{}"
-                        : targetUserPreview.validationError
-                          ? "incomplete target"
-                          : JSON.stringify(targetUserPreview.payload)}
-                    </code>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={isBusy}
-                    className={`inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      clearScope === "all"
-                        ? "bg-rose-600 hover:bg-rose-700"
-                        : "bg-slate-900 hover:bg-slate-800"
-                    }`}
-                  >
-                    {inFlight === "clearLogs" ? (
-                      <Loader2
-                        className="h-4 w-4 animate-spin"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <Database className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    {clearScope === "all"
-                      ? "Clear All Users' Logs…"
-                      : "Clear Selected User Logs"}
+                      aria-hidden="true"
+                    />
                   </button>
                 </div>
-              </form>
-
-              <StepBanner feedback={step2Feedback} />
-
-              {clearResult && (
-                <div className="mt-4 flex flex-wrap items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
-                  <div>
-                    <span className="text-xs font-medium text-slate-500">
-                      deletedCount
-                    </span>
-                    <p className="font-mono text-lg font-bold text-slate-900 tabular-nums">
-                      {clearResult.deletedCount}
-                    </p>
-                  </div>
-                  <div className="h-8 w-px bg-slate-200" aria-hidden="true" />
-                  <div>
-                    <span className="text-xs font-medium text-slate-500">
-                      userId
-                    </span>
-                    <p className="font-mono text-xs font-semibold text-slate-800">
-                      {clearResult.userId ?? "null (all users)"}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </section>
-
-            {/* Step 3: Trigger Auto-Recharge Cron Manually */}
-            <section
-              aria-labelledby="step-3-heading"
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
-            >
-              <div className="flex items-start gap-3">
-                <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-700 font-mono text-sm font-bold text-white">
-                  3
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2
-                      id="step-3-heading"
-                      className="text-base font-semibold text-slate-900"
-                    >
-                      Trigger Auto-Recharge Cron
-                    </h2>
-                    <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
-                      POST /api/v3/taskRunner/manualAutoRecharge
-                    </code>
-                  </div>
-                  <p className="mt-1 text-sm text-slate-600">
-                    Starts the auto-recharge job manually in the background. On
-                    non-production servers, the backend safety filter restricts
-                    execution to test phone{" "}
-                    <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-slate-800">
-                      {DEFAULT_QA_PHONE}
-                    </code>
-                    .
-                  </p>
-                </div>
               </div>
+            </div>
 
-              {cronConflict409 && (
-                <div
-                  role="alert"
-                  className="mt-4 flex items-start gap-3 rounded-xl border border-amber-400 bg-amber-50 p-3.5 text-amber-950"
-                >
-                  <AlertTriangle
-                    className="mt-0.5 h-5 w-5 shrink-0 text-amber-600"
-                    aria-hidden="true"
-                  />
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-amber-200 px-2 py-0.5 font-mono text-xs font-bold text-amber-950">
-                        409 Already Running
-                      </span>
-                      <span className="text-sm font-semibold">
-                        {cronConflict409}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-amber-900">
-                      Wait for the active background cron run to finish before
-                      re-triggering.
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
-                <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  Sends empty JSON body <code>{"{}"}</code> and returns
-                  immediately while cron runs in background.
-                </span>
-
+            {/* Right: Always-accessible Clear Logs & Trigger Cron Buttons */}
+            <div className="flex flex-col gap-1.5 sm:items-end">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={handleTriggerCronClick}
+                  onClick={() => setConfirmAllOpen(true)}
                   disabled={isBusy}
-                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  title="POST /api/v3/taskRunner/clearAutoRechargeLogs ({}) — preserves mandate history"
+                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+                >
+                  {inFlight === "clearLogs" ? (
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Database className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  Clear AUTO_RECHARGE Logs
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleTriggerCronClick()}
+                  disabled={isBusy}
+                  title="POST /api/v3/taskRunner/manualAutoRecharge ({})"
+                  className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
                 >
                   {inFlight === "triggerCron" ? (
                     <Loader2
@@ -1280,7 +798,481 @@ export function QaDashboard() {
                 </button>
               </div>
 
-              <StepBanner feedback={step3Feedback} />
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+                <span>
+                  Clear sends <code>{"{}"}</code> (mandates preserved)
+                  {clearResult !== null && (
+                    <>
+                      {" "}
+                      • Last deleted:{" "}
+                      <strong className="font-mono text-slate-800">
+                        {clearResult.deletedCount}
+                      </strong>
+                    </>
+                  )}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Collapsible Backend Base URL & Proxy Settings Drawer */}
+          {serverPanelOpen && (
+            <form
+              id={serverPanelId}
+              onSubmit={(e) => {
+                e.preventDefault();
+                setServerPanelOpen(false);
+                void handleReloadAll();
+              }}
+              className="mt-3 flex flex-col gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:flex-row sm:items-end"
+            >
+              <div className="flex-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor={baseUrlInputId}
+                    className="text-xs font-semibold text-slate-700"
+                  >
+                    Backend Base URL (persisted in localStorage)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setBaseUrl("http://localhost:8080");
+                        void handleReloadAll("http://localhost:8080");
+                      }}
+                      className={`min-h-6 rounded px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                        sanitizeBaseUrl(baseUrl) === "http://localhost:8080"
+                          ? "bg-teal-700 text-white"
+                          : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      Local :8080
+                    </button>
+                    {DEFAULT_API_BASE_URL !== "http://localhost:8080" && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setBaseUrl(DEFAULT_API_BASE_URL);
+                          void handleReloadAll(DEFAULT_API_BASE_URL);
+                        }}
+                        className={`min-h-6 rounded px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                          sanitizeBaseUrl(baseUrl) ===
+                          sanitizeBaseUrl(DEFAULT_API_BASE_URL)
+                            ? "bg-teal-700 text-white"
+                            : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                        }`}
+                      >
+                        Env Default
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  id={baseUrlInputId}
+                  type="url"
+                  inputMode="url"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  placeholder="http://localhost:8080"
+                  aria-invalid={!baseUrlValid}
+                  className={`mt-1.5 min-h-9 w-full rounded-lg border px-3 py-1 font-mono text-sm text-slate-900 shadow-xs ${
+                    baseUrlValid
+                      ? "border-slate-300 bg-white"
+                      : "border-rose-500 bg-rose-50"
+                  }`}
+                />
+              </div>
+
+              <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 select-none">
+                <input
+                  type="checkbox"
+                  checked={viaProxy}
+                  onChange={(e) => setViaProxy(e.target.checked)}
+                  className="h-4 w-4 accent-teal-700"
+                />
+                <span>Use Next.js Proxy</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={isBusy || !baseUrlValid}
+                className="min-h-9 rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Apply &amp; Load
+              </button>
+            </form>
+          )}
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6">
+        {/* Explicit HTTP 403 Production Block Alert */}
+        {productionAlert && (
+          <div
+            role="alert"
+            className="mb-5 flex flex-wrap items-start justify-between gap-3 rounded-xl border-2 border-rose-500 bg-rose-50 p-4 text-rose-950 shadow-sm"
+          >
+            <div className="flex items-start gap-3">
+              <AlertOctagon
+                className="mt-0.5 h-5 w-5 shrink-0 text-rose-600"
+                aria-hidden="true"
+              />
+              <div>
+                <h2 className="text-sm font-bold text-rose-900">
+                  HTTP 403 Forbidden — Non-Prod Guardrail Triggered
+                </h2>
+                <p className="mt-1 text-sm text-rose-800">
+                  Endpoint{" "}
+                  <code className="rounded bg-rose-100 px-1.5 py-0.5 font-mono text-xs">
+                    {productionAlert.endpoint}
+                  </code>{" "}
+                  returned <strong>403</strong>:{" "}
+                  <span>{productionAlert.message}</span>. Ensure the target
+                  server is non-production (and{" "}
+                  <code className="rounded bg-rose-100 px-1 py-0.5 font-mono text-xs">
+                    WA_TEST_MODE !== &apos;false&apos;
+                  </code>{" "}
+                  for WABA users).
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setProductionAlert(null)}
+              className="min-h-8 rounded-md border border-rose-300 bg-white px-3 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Inline Status Banners for Header Actions (Clear Logs + Trigger Cron + 409) */}
+        {(clearFeedback || cronFeedback || cronConflict409) && (
+          <div className="mb-5 space-y-2.5">
+            {cronConflict409 && (
+              <div
+                role="alert"
+                className="flex items-start gap-3 rounded-xl border border-amber-400 bg-amber-50 p-3.5 text-amber-950"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-5 w-5 shrink-0 text-amber-600"
+                  aria-hidden="true"
+                />
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-amber-200 px-2 py-0.5 font-mono text-xs font-bold text-amber-950">
+                      409 Already Running
+                    </span>
+                    <span className="text-sm font-semibold">
+                      {cronConflict409}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-amber-900">
+                    Wait for the active background cron run to finish before
+                    re-triggering. Auto-Poll is active below.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {clearFeedback && <StepBanner feedback={clearFeedback} compact />}
+              {cronFeedback && !cronConflict409 && (
+                <StepBanner feedback={cronFeedback} compact />
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Main 2-column layout: Cron Progress + WABA Users on Left, Activity Log on Right */}
+        <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
+          <div className="space-y-6">
+            <CronProgressPanel
+              statusData={statusData}
+              loading={statusLoading || inFlight === "fetchStatus"}
+              errorMessage={statusError}
+              lastUpdatedAt={statusUpdatedAt}
+              scopeFilter={scopeFilter}
+              statusFilter={statusFilter}
+              autoPoll={autoPoll}
+              disabled={isBusy}
+              onScopeChange={handleScopeChange}
+              onStatusFilterChange={handleStatusFilterChange}
+              onAutoPollChange={setAutoPoll}
+              onRefresh={() => void handleRefreshStatusClick()}
+            />
+
+            <section
+              aria-labelledby="waba-users-heading"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2
+                      id="waba-users-heading"
+                      className="text-base font-semibold text-slate-900"
+                    >
+                      WABA Test Users &amp; Wallet Balances
+                    </h2>
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-xs font-semibold text-slate-700 tabular-nums">
+                      {wabaUsers.length} user{wabaUsers.length === 1 ? "" : "s"}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm text-slate-600">
+                    Accounts whose <code>lastName</code> includes{" "}
+                    <code>&quot;WABA&quot;</code> (case-insensitive) via{" "}
+                    <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700">
+                      GET /api/v3/taskRunner/getWabaUsers
+                    </code>
+                    . Enter <code>+amount</code> or <code>-amount</code> per
+                    user (cron triggers at{" "}
+                    <code className="rounded bg-amber-50 px-1 font-mono text-xs font-semibold text-amber-900">
+                      &lt;= {AUTO_RECHARGE_THRESHOLD_LITRES} L
+                    </code>
+                    ).
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshUsersClick()}
+                  disabled={isBusy}
+                  className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-xs transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {inFlight === "fetchUsers" || usersLoading ? (
+                    <Loader2
+                      className="h-4 w-4 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  Refresh Users
+                </button>
+              </div>
+
+              <StepBanner feedback={usersFeedback} />
+
+              <div className="mt-5">
+                {usersLoading && users.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2.5 rounded-xl border border-dashed border-slate-200 bg-slate-50 py-10 text-sm text-slate-600">
+                    <Loader2
+                      className="h-4 w-4 animate-spin text-teal-700"
+                      aria-hidden="true"
+                    />
+                    <span>Loading WABA test users…</span>
+                  </div>
+                ) : wabaUsers.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-10 text-center">
+                    <Users
+                      className="h-6 w-6 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <p className="mt-2 text-sm font-medium text-slate-700">
+                      No WABA users loaded
+                    </p>
+                    <p className="mt-1 max-w-md text-xs text-slate-500">
+                      Verify the Backend Base URL is running in non-production
+                      with <code>WA_TEST_MODE !== &apos;false&apos;</code> and
+                      test accounts whose <code>lastName</code> matches{" "}
+                      <code>/WABA/i</code>, then click Refresh Users.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="space-y-3">
+                    {wabaUsers.map((user) => {
+                      const fullName =
+                        `${user.firstName ?? ""} ${user.lastName ?? ""}`.trim() ||
+                        "Unnamed User";
+                      const isEligible =
+                        user.balance <= AUTO_RECHARGE_THRESHOLD_LITRES;
+                      const inputId = `delta-${user._id}`;
+                      const hintId = `delta-hint-${user._id}`;
+                      const feedback = rowFeedback[user._id];
+                      const isRowUpdating = updatingUserId === user._id;
+
+                      return (
+                        <li
+                          key={user._id}
+                          className="rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+                        >
+                          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                            {/* User identity & balance metrics */}
+                            <div className="min-w-0 flex-1 space-y-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-bold text-slate-900">
+                                  {fullName}
+                                </span>
+                                <span className="rounded bg-slate-200/80 px-2 py-0.5 font-mono text-xs font-medium text-slate-800">
+                                  {user.phoneNumber}
+                                </span>
+                                <span
+                                  className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                                    isEligible
+                                      ? "bg-emerald-100 text-emerald-900"
+                                      : "bg-amber-100 text-amber-900"
+                                  }`}
+                                >
+                                  {isEligible
+                                    ? `<= ${AUTO_RECHARGE_THRESHOLD_LITRES} L (Auto-Recharge Eligible)`
+                                    : `> ${AUTO_RECHARGE_THRESHOLD_LITRES} L`}
+                                </span>
+                              </div>
+
+                              <dl className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                                <div>
+                                  <dt className="inline text-slate-500">
+                                    balance:{" "}
+                                  </dt>
+                                  <dd className="inline font-mono text-sm font-bold text-slate-900 tabular-nums">
+                                    {user.balance} L
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-slate-500">
+                                    reward:{" "}
+                                  </dt>
+                                  <dd className="inline font-mono font-semibold text-slate-800 tabular-nums">
+                                    {user.rewardBalance} L
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-slate-500">
+                                    regularQty:{" "}
+                                  </dt>
+                                  <dd className="inline font-mono font-semibold text-slate-800 tabular-nums">
+                                    {user.regularQuantity ?? "—"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-slate-500">
+                                    deliveryType:{" "}
+                                  </dt>
+                                  <dd className="inline font-mono font-semibold text-slate-800">
+                                    {user.deliveryType ?? "—"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-slate-500">
+                                    lowBalanceDays:{" "}
+                                  </dt>
+                                  <dd className="inline font-mono font-semibold text-slate-800 tabular-nums">
+                                    {user.lowBalanceDays}
+                                  </dd>
+                                </div>
+                                <div className="max-w-full truncate">
+                                  <dt className="inline text-slate-500">
+                                    _id:{" "}
+                                  </dt>
+                                  <dd
+                                    className="inline font-mono text-[11px] text-slate-600"
+                                    title={user._id}
+                                  >
+                                    {user._id}
+                                  </dd>
+                                </div>
+                              </dl>
+                            </div>
+
+                            {/* Per-user signed balance delta text input */}
+                            <form
+                              onSubmit={(e) =>
+                                void handleUpdateUserBalance(e, user)
+                              }
+                              className="flex shrink-0 flex-col gap-1.5 sm:flex-row sm:items-end"
+                            >
+                              <div>
+                                <label
+                                  htmlFor={inputId}
+                                  className="block text-[11px] font-semibold text-slate-700"
+                                >
+                                  Modify Balance (L)
+                                </label>
+                                <span id={hintId} className="sr-only">
+                                  Enter a positive or negative delta in litres,
+                                  such as +10 or -10
+                                </span>
+                                <input
+                                  id={inputId}
+                                  type="text"
+                                  inputMode="decimal"
+                                  autoCorrect="off"
+                                  autoCapitalize="off"
+                                  spellCheck={false}
+                                  aria-describedby={hintId}
+                                  placeholder="+10 or -10"
+                                  value={amountDrafts[user._id] ?? ""}
+                                  onChange={(e) =>
+                                    setAmountDrafts((prev) => ({
+                                      ...prev,
+                                      [user._id]: e.target.value,
+                                    }))
+                                  }
+                                  className="mt-1 min-h-10 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 shadow-xs sm:w-36"
+                                />
+                              </div>
+
+                              <button
+                                type="submit"
+                                disabled={isBusy}
+                                className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {isRowUpdating && (
+                                  <Loader2
+                                    className="h-3.5 w-3.5 animate-spin"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                Update Balance
+                              </button>
+                            </form>
+                          </div>
+
+                          {feedback && (
+                            <div
+                              role={
+                                feedback.tone === "error" ? "alert" : "status"
+                              }
+                              className={`mt-3 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+                                feedback.tone === "success"
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                                  : "border-rose-200 bg-rose-50 text-rose-900"
+                              }`}
+                            >
+                              {feedback.tone === "success" ? (
+                                <CheckCircle2
+                                  className="h-3.5 w-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <AlertOctagon
+                                  className="h-3.5 w-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              {feedback.status !== null && (
+                                <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[11px] font-semibold ring-1 ring-black/10">
+                                  {feedback.status === 0
+                                    ? "NETWORK"
+                                    : `HTTP ${feedback.status}`}
+                                </span>
+                              )}
+                              <span>{feedback.message}</span>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
             </section>
           </div>
 
@@ -1294,7 +1286,7 @@ export function QaDashboard() {
 
       <ConfirmAllUsersDialog
         open={confirmAllOpen}
-        onConfirm={handleConfirmClearAll}
+        onConfirm={() => void handleConfirmClearAll()}
         onCancel={() => setConfirmAllOpen(false)}
       />
     </div>

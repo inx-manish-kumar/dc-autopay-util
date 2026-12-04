@@ -25,6 +25,8 @@ Internal **non-production QA dashboard** built with Next.js (App Router + TypeSc
 
 All requests target `/api/v3/taskRunner/*` on the configured non-production server:
 
+- `GET /api/v3/taskRunner/getWabaUsers`
+- `GET /api/v3/taskRunner/getAutoRechargeStatus`
 - `POST /api/v3/taskRunner/updateUserBalance`
 - `POST /api/v3/taskRunner/clearAutoRechargeLogs`
 - `POST /api/v3/taskRunner/manualAutoRecharge`

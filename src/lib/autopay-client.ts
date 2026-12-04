@@ -8,9 +8,6 @@ export const DEFAULT_QA_PHONE = "6378259689";
 export const STORAGE_KEYS = {
   baseUrl: "dc_qa_api_base_url",
   viaProxy: "dc_qa_via_proxy",
-  phoneNumber: "dc_qa_phone_number",
-  userId: "dc_qa_user_id",
-  lookupMode: "dc_qa_lookup_mode",
 } as const;
 
 export function sanitizeBaseUrl(url: string): string {
@@ -26,13 +23,14 @@ export function isValidHttpUrl(url: string): boolean {
   }
 }
 
-export async function postTaskRunner<T>(options: {
+export async function callTaskRunner<T>(options: {
+  method: "GET" | "POST";
   endpoint: string;
-  payload: Record<string, unknown>;
+  payload?: Record<string, unknown>;
   baseUrl: string;
   viaProxy: boolean;
 }): Promise<ProxyCallResult<T>> {
-  const { endpoint, payload, baseUrl, viaProxy } = options;
+  const { method, endpoint, payload, baseUrl, viaProxy } = options;
   const cleanBase = sanitizeBaseUrl(baseUrl) || DEFAULT_API_BASE_URL;
   const normalizedEndpoint = endpoint.startsWith("/")
     ? endpoint
@@ -43,9 +41,11 @@ export async function postTaskRunner<T>(options: {
     : `${cleanBase}${normalizedEndpoint}`;
 
   const headers: Record<string, string> = {
-    "content-type": "application/json",
     accept: "application/json",
   };
+  if (method === "POST") {
+    headers["content-type"] = "application/json";
+  }
   if (viaProxy) {
     headers["x-target-base-url"] = cleanBase;
   }
@@ -54,9 +54,10 @@ export async function postTaskRunner<T>(options: {
 
   try {
     const response = await fetch(fetchUrl, {
-      method: "POST",
+      method,
       headers,
-      body: JSON.stringify(payload),
+      body: method === "POST" ? JSON.stringify(payload ?? {}) : undefined,
+      cache: "no-store",
     });
 
     const latencyMs = Math.round(performance.now() - startedAt);
